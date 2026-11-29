@@ -2619,8 +2619,13 @@ fun exportTotalPdf(context: Context, db: KassenDb, org: OrganizationInfo, prefs:
 }
 
 
-private data class PurchaseReceipt(val number: Long, val date: String, val merchant: String, val goods: String, val netCents: Long, val rate: Int) {
-    val grossCents: Long get() = (netCents * (100 + rate) + 50) / 100
+private fun purchaseRound(value: java.math.BigDecimal): Long = value.setScale(0, java.math.RoundingMode.HALF_UP).longValueExact()
+private fun purchaseNet(gross: Long, rate: Int): Long = purchaseRound(gross.toBigDecimal().multiply(100.toBigDecimal()).divide((100 + rate).toBigDecimal(), 12, java.math.RoundingMode.HALF_UP))
+private fun purchaseGross(net: Long, rate: Int): Long = purchaseRound(net.toBigDecimal().multiply((100 + rate).toBigDecimal()).movePointLeft(2))
+private fun purchaseTaxLabel(rate: Int): String = when (rate) { 7 -> "7 % (z. B. auf Speisen)"; 19 -> "19 % (z. B. auf Getränke)"; else -> "0 % (steuerfrei)" }
+private data class PurchaseReceipt(val number: Long, val date: String, val merchant: String, val goods: String, val netCents: Long, val rate: Int, val grossCents: Long = purchaseGross(netCents, rate), val saleGross: Long? = null) {
+    val inputTax: Long get() = grossCents - netCents
+    val outputTax: Long? get() = saleGross?.let { it - purchaseNet(it, rate) }
 }
 
 @Composable
@@ -2630,7 +2635,8 @@ private fun PurchasePage(modifier: Modifier, prefs: android.content.SharedPrefer
             val json = org.json.JSONArray(prefs.getString("purchase_receipts", "[]") ?: "[]")
             for (i in 0 until json.length()) {
                 val r = json.getJSONObject(i)
-                add(PurchaseReceipt(r.getLong("number"), r.getString("date"), r.getString("merchant"), r.getString("goods"), r.getLong("netCents"), r.getInt("rate")))
+                val n = r.getLong("netCents"); val t = r.getInt("rate")
+                add(PurchaseReceipt(r.getLong("number"), r.getString("date"), r.getString("merchant"), r.getString("goods"), n, t, r.optLong("grossCents", purchaseGross(n,t)), if (r.isNull("saleGross")) null else r.getLong("saleGross")))
             }
         }
     }
@@ -2639,62 +2645,91 @@ private fun PurchasePage(modifier: Modifier, prefs: android.content.SharedPrefer
     var date by remember { mutableStateOf(today) }
     var merchant by remember { mutableStateOf("") }
     var goods by remember { mutableStateOf("") }
-    var net by remember { mutableStateOf("") }
+    var purchase by remember { mutableStateOf("") }
+    var fromGross by remember { mutableStateOf(false) }
+    var sale by remember { mutableStateOf("") }
+    var saleMode by remember { mutableStateOf("percent") }
     var rate by remember { mutableStateOf<Int?>(null) }
     var expanded by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
-    val netCents = net.trim().replace(',', '.').takeIf { it.matches(Regex("[0-9]{1,9}([.][0-9]{1,2})?")) }?.toBigDecimalOrNull()?.movePointRight(2)?.toLong()
-    val gross = if (netCents != null && rate != null) (netCents * (100 + rate!!) + 50) / 100 else null
-    fun money(cents: Long) = String.format(Locale.GERMANY, "%.2f €", cents / 100.0)
-    fun resetForm() { editing = null; date = today; merchant = ""; goods = ""; net = ""; rate = null; error = "" }
+    fun decimal(raw: String) = raw.trim().replace(',', '.').takeIf { it.matches(Regex("[0-9]{1,9}([.][0-9]{0,2})?")) }?.toBigDecimalOrNull()
+    fun cents(raw: String) = decimal(raw)?.movePointRight(2)?.toLong()
+    fun field(c: Long) = String.format(Locale.GERMANY, "%.2f", c / 100.0)
+    fun money(c: Long) = field(c) + " €"
+    val t = rate
+    val entered = cents(purchase)
+    val net = if (fromGross) { if (entered != null && t != null) purchaseNet(entered,t) else null } else entered
+    val gross = if (fromGross) entered else if (entered != null && t != null) purchaseGross(entered,t) else null
+    val percent = sale.trim().replace(',', '.').takeIf { it.matches(Regex("-?[0-9]{1,9}([.][0-9]{0,2})?")) }?.toBigDecimalOrNull()?.takeIf { it >= (-100).toBigDecimal() }
+    val saleGross = when (saleMode) {
+        "gross" -> cents(sale)
+        "net" -> if (t != null) cents(sale)?.let { purchaseGross(it, t) } else null
+        else -> if (gross != null && percent != null) runCatching { purchaseRound(gross.toBigDecimal().multiply(java.math.BigDecimal.ONE.add(percent.movePointLeft(2)))) }.getOrNull() else null
+    }
+    val saleNet = if (saleMode == "net") cents(sale) else if (saleGross != null && t != null) purchaseNet(saleGross, t) else null
+    val markup = if (saleMode == "percent") sale else if (gross != null && gross > 0 && saleGross != null) String.format(Locale.GERMANY, "%.2f", (saleGross.toDouble() / gross - 1) * 100) else ""
+    val inputTax = if (gross != null && net != null) gross-net else null
+    val outputTax = if (saleGross != null && t != null) saleGross-purchaseNet(saleGross,t) else null
+    fun resetForm() { editing = null; date = today; merchant = ""; goods = ""; purchase = ""; fromGross = false; sale = ""; saleMode = "percent"; rate = null; error = "" }
     fun save() {
         val format = SimpleDateFormat("dd.MM.yyyy", Locale.GERMANY).apply { isLenient = false }
         val validDate = runCatching { format.parse(date)?.let { format.format(it) == date } == true }.getOrDefault(false)
-        if (!validDate || merchant.isBlank() || goods.isBlank() || netCents == null || rate == null) {
-            error = "Bitte Datum (TT.MM.JJJJ), Händler, Ware, Netto und Steuersatz vollständig eingeben."; return
-        }
+        if (!validDate || merchant.isBlank() || goods.isBlank() || net == null || gross == null || t == null || (sale.isNotBlank() && saleGross == null)) { error = "Bitte gültige Beleg- und Betragsangaben eingeben."; return }
         val number = editing ?: ((receipts.maxOfOrNull { it.number } ?: 0L) + 1L)
-        val receipt = PurchaseReceipt(number, date, merchant.trim(), goods.trim(), netCents, rate!!)
+        val receipt = PurchaseReceipt(number,date,merchant.trim(),goods.trim(),net,t,gross,saleGross)
         val updated = receipts.filter { it.number != number }.plus(receipt).sortedBy { it.number }
         val json = org.json.JSONArray()
-        updated.forEach { r -> json.put(org.json.JSONObject().put("number", r.number).put("date", r.date).put("merchant", r.merchant).put("goods", r.goods).put("netCents", r.netCents).put("rate", r.rate)) }
-        if (!prefs.edit().putString("purchase_receipts", json.toString()).commit()) { error = "Speichern fehlgeschlagen."; return }
+        updated.forEach { r -> json.put(org.json.JSONObject().put("number",r.number).put("date",r.date).put("merchant",r.merchant).put("goods",r.goods).put("netCents",r.netCents).put("rate",r.rate).put("grossCents",r.grossCents).put("saleGross",r.saleGross ?: org.json.JSONObject.NULL)) }
+        if (!prefs.edit().putString("purchase_receipts",json.toString()).commit()) { error = "Speichern fehlgeschlagen."; return }
         receipts.clear(); receipts.addAll(updated); resetForm()
     }
     Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("Einkauf und Kalkulation", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
         Text(editing?.let { "Beleg Nr. $it bearbeiten" } ?: "Neuer Beleg Nr. ${(receipts.maxOfOrNull { it.number } ?: 0L) + 1L}", fontWeight = FontWeight.Bold)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(date, { date = it }, label = { Text("Einkaufsdatum") }, placeholder = { Text("TT.MM.JJJJ") }, singleLine = true, modifier = Modifier.weight(1f))
-            OutlinedTextField(merchant, { merchant = it }, label = { Text("Händler") }, singleLine = true, modifier = Modifier.weight(1f))
+            OutlinedTextField(date,{date=it},label={Text("Einkaufsdatum")},placeholder={Text("TT.MM.JJJJ")},singleLine=true,modifier=Modifier.weight(1f))
+            OutlinedTextField(merchant,{merchant=it},label={Text("Händler")},singleLine=true,modifier=Modifier.weight(1f))
         }
-        OutlinedTextField(goods, { goods = it }, label = { Text("Ware") }, modifier = Modifier.fillMaxWidth())
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(net, { net = it }, label = { Text("Netto (€)") }, singleLine = true, modifier = Modifier.weight(1f))
-            Box(Modifier.weight(1f)) {
-                OutlinedButton(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth()) { Text(rate?.let { "Steuersatz: $it %" } ?: "Steuersatz wählen") }
-                DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                    listOf(0, 7, 19).forEach { value -> DropdownMenuItem(text = { Text("$value %") }, onClick = { rate = value; expanded = false }) }
-                }
-            }
+        OutlinedTextField(goods,{goods=it},label={Text("Ware")},modifier=Modifier.fillMaxWidth())
+        Box(Modifier.fillMaxWidth()) {
+            OutlinedButton(onClick={expanded=true},modifier=Modifier.fillMaxWidth()) { Text(t?.let { purchaseTaxLabel(it) } ?: "Steuersatz wählen") }
+            DropdownMenu(expanded=expanded,onDismissRequest={expanded=false}) { listOf(0,7,19).forEach { value -> DropdownMenuItem(text={Text(purchaseTaxLabel(value))},onClick={rate=value;expanded=false}) } }
         }
-        Text("Brutto: ${gross?.let { money(it) } ?: "–"}", fontWeight = FontWeight.Bold)
-        if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { save() }, modifier = Modifier.weight(1f)) { Text(if (editing == null) "Eingabe" else "Änderungen speichern") }
-            if (editing != null) OutlinedButton(onClick = { resetForm() }) { Text("Abbrechen") }
+        Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(if (!fromGross) purchase else net?.let { field(it) } ?: "",{fromGross=false;purchase=it},label={Text("Netto (€)")},singleLine=true,modifier=Modifier.weight(1f))
+            OutlinedTextField(if (fromGross) purchase else gross?.let { field(it) } ?: "",{fromGross=true;purchase=it},label={Text("Brutto (€)")},singleLine=true,modifier=Modifier.weight(1f))
         }
-        Text("Erfasste Belege (${receipts.size})", style = MaterialTheme.typography.titleLarge)
-        Text("Netto: ${money(receipts.sumOf { it.netCents })}   |   Brutto: ${money(receipts.sumOf { it.grossCents })}", fontWeight = FontWeight.Bold)
+        Text("Vorsteuer: ${inputTax?.let { money(it) } ?: "–"}")
+        Text("Verkaufskalkulation",style=MaterialTheme.typography.titleLarge)
+        Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(markup,{saleMode="percent";sale=it},label={Text("Wertsteigerung brutto (%)")},singleLine=true,modifier=Modifier.weight(1f))
+            OutlinedTextField(if (saleMode == "gross") sale else saleGross?.let { field(it) } ?: "",{saleMode="gross";sale=it},label={Text("Verkaufswert brutto (€)")},singleLine=true,modifier=Modifier.weight(1f))
+        }
+        OutlinedTextField(if (saleMode == "net") sale else saleNet?.let { field(it) } ?: "", {saleMode="net";sale=it}, label={Text("Verkaufswert netto (€)")}, singleLine=true, modifier=Modifier.fillMaxWidth())
+        Text("Erlössteuer: ${outputTax?.let { money(it) } ?: "–"}")
+        Text("Steuerdifferenz: ${if (outputTax != null && inputTax != null) money(outputTax-inputTax) else "–"}",fontWeight=FontWeight.Bold)
+        if (error.isNotEmpty()) Text(error,color=MaterialTheme.colorScheme.error)
+        Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            Button(onClick={save()},modifier=Modifier.weight(1f)) { Text(if (editing == null) "Eingabe" else "Änderungen speichern") }
+            if (editing != null) OutlinedButton(onClick={resetForm()}) { Text("Abbrechen") }
+        }
+        Text("Erfasste Belege (${receipts.size})",style=MaterialTheme.typography.titleLarge)
+        Text("Netto: ${money(receipts.sumOf { it.netCents })} | Brutto: ${money(receipts.sumOf { it.grossCents })}",fontWeight=FontWeight.Bold)
         receipts.forEach { r ->
             Card(Modifier.fillMaxWidth()) {
-                Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().padding(12.dp),verticalAlignment=Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text("Nr. ${r.number} – ${r.date} – ${r.merchant}", fontWeight = FontWeight.Bold)
+                        Text("Nr. ${r.number} – ${r.date} – ${r.merchant}",fontWeight=FontWeight.Bold)
                         Text(r.goods)
                         Text("Netto ${money(r.netCents)} | ${r.rate} % | Brutto ${money(r.grossCents)}")
+                        Text("Vorsteuer: ${money(r.inputTax)}")
+                        Text("Verkaufswert netto: ${r.saleGross?.let { money(purchaseNet(it,r.rate)) } ?: "–"}")
+                        Text("Wertsteigerung brutto: ${if (r.grossCents > 0 && r.saleGross != null) String.format(Locale.GERMANY, "%.2f %%", (r.saleGross.toDouble()/r.grossCents-1)*100) else "–"}")
+                        Text("Verkaufswert brutto: ${r.saleGross?.let { money(it) } ?: "–"}")
+                        Text("Erlössteuer: ${r.outputTax?.let { money(it) } ?: "–"}")
+                        Text("Steuerdifferenz: ${r.outputTax?.let { money(it-r.inputTax) } ?: "–"}",fontWeight=FontWeight.Bold)
                     }
-                    OutlinedButton(onClick = { editing = r.number; date = r.date; merchant = r.merchant; goods = r.goods; net = String.format(Locale.GERMANY, "%.2f", r.netCents / 100.0); rate = r.rate; error = "" }) { Text("Bearbeiten") }
+                    OutlinedButton(onClick={editing=r.number;date=r.date;merchant=r.merchant;goods=r.goods;fromGross=true;purchase=field(r.grossCents);rate=r.rate;saleMode="gross";sale=r.saleGross?.let { field(it) } ?: "";error=""}) { Text("Bearbeiten") }
                 }
             }
         }
