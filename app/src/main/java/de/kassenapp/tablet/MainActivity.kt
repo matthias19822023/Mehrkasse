@@ -1008,8 +1008,15 @@ fun KassenApp() {
                 onCountCash = { navigateTo("countcash") },
                 onSymbolManagement = { navigateTo("symbols") },
                 onProfiles = { navigateTo("profiles") },
+                onPurchases = { navigateTo("purchases") },
                 onRole = { pinAction = "open_role"; showPinDialog = true }
             )
+
+            "purchases" -> if (prefs.getString("register_role", "Masterkasse") == "Masterkasse") {
+                PurchasePage(Modifier.padding(padding), prefs)
+            } else {
+                Text("Nur auf der Masterkasse verfügbar", modifier = Modifier.padding(padding))
+            }
 
             "role" -> RegisterRolePage(
                 modifier = Modifier.padding(padding),
@@ -1397,6 +1404,7 @@ fun SettingsPage(
     onCountCash: () -> Unit,
     onSymbolManagement: () -> Unit,
     onProfiles: () -> Unit,
+    onPurchases: () -> Unit,
     onRole: () -> Unit
 ) {
     Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -1406,6 +1414,7 @@ fun SettingsPage(
         Button(onClick = onProfiles, enabled = !isAdditionalRegister, modifier = Modifier.fillMaxWidth().height(72.dp)) { Text("Profile") }
         OutlinedButton(onClick = onRole, modifier = Modifier.fillMaxWidth().height(64.dp)) { Text("Rolle (PIN geschützt)") }
         Button(onClick = onOrganization, enabled = !isAdditionalRegister, modifier = Modifier.fillMaxWidth().height(72.dp)) { Text("Organisation") }
+        Button(onClick = onPurchases, enabled = !isAdditionalRegister, modifier = Modifier.fillMaxWidth().height(72.dp)) { Text("Einkauf und Kalkulation") }
         Button(onClick = onCountCash, modifier = Modifier.fillMaxWidth().height(72.dp)) { Text("Kasse zählen") }
         OutlinedButton(onClick = onPinChange, modifier = Modifier.fillMaxWidth().height(72.dp)) { Text("PIN ändern") }
     }
@@ -2606,5 +2615,88 @@ fun exportTotalPdf(context: Context, db: KassenDb, org: OrganizationInfo, prefs:
         }
         if (handovers.isEmpty() && totals.isEmpty()) rows.add("Noch keine Gesamtauswertung vorhanden.")
         createReportPdf(context, "Gesamtauswertung.pdf", "Gesamtauswertung", org, "Gesamter gespeicherter Zeitraum", rows)
+    }
+}
+
+
+private data class PurchaseReceipt(val number: Long, val date: String, val merchant: String, val goods: String, val netCents: Long, val rate: Int) {
+    val grossCents: Long get() = (netCents * (100 + rate) + 50) / 100
+}
+
+@Composable
+private fun PurchasePage(modifier: Modifier, prefs: android.content.SharedPreferences) {
+    val receipts = remember {
+        mutableStateListOf<PurchaseReceipt>().apply {
+            val json = org.json.JSONArray(prefs.getString("purchase_receipts", "[]") ?: "[]")
+            for (i in 0 until json.length()) {
+                val r = json.getJSONObject(i)
+                add(PurchaseReceipt(r.getLong("number"), r.getString("date"), r.getString("merchant"), r.getString("goods"), r.getLong("netCents"), r.getInt("rate")))
+            }
+        }
+    }
+    val today = remember { SimpleDateFormat("dd.MM.yyyy", Locale.GERMANY).format(java.util.Date()) }
+    var editing by remember { mutableStateOf<Long?>(null) }
+    var date by remember { mutableStateOf(today) }
+    var merchant by remember { mutableStateOf("") }
+    var goods by remember { mutableStateOf("") }
+    var net by remember { mutableStateOf("") }
+    var rate by remember { mutableStateOf<Int?>(null) }
+    var expanded by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+    val netCents = net.trim().replace(',', '.').takeIf { it.matches(Regex("[0-9]{1,9}([.][0-9]{1,2})?")) }?.toBigDecimalOrNull()?.movePointRight(2)?.toLong()
+    val gross = if (netCents != null && rate != null) (netCents * (100 + rate!!) + 50) / 100 else null
+    fun money(cents: Long) = String.format(Locale.GERMANY, "%.2f €", cents / 100.0)
+    fun resetForm() { editing = null; date = today; merchant = ""; goods = ""; net = ""; rate = null; error = "" }
+    fun save() {
+        val format = SimpleDateFormat("dd.MM.yyyy", Locale.GERMANY).apply { isLenient = false }
+        val validDate = runCatching { format.parse(date)?.let { format.format(it) == date } == true }.getOrDefault(false)
+        if (!validDate || merchant.isBlank() || goods.isBlank() || netCents == null || rate == null) {
+            error = "Bitte Datum (TT.MM.JJJJ), Händler, Ware, Netto und Steuersatz vollständig eingeben."; return
+        }
+        val number = editing ?: ((receipts.maxOfOrNull { it.number } ?: 0L) + 1L)
+        val receipt = PurchaseReceipt(number, date, merchant.trim(), goods.trim(), netCents, rate!!)
+        val updated = receipts.filter { it.number != number }.plus(receipt).sortedBy { it.number }
+        val json = org.json.JSONArray()
+        updated.forEach { r -> json.put(org.json.JSONObject().put("number", r.number).put("date", r.date).put("merchant", r.merchant).put("goods", r.goods).put("netCents", r.netCents).put("rate", r.rate)) }
+        if (!prefs.edit().putString("purchase_receipts", json.toString()).commit()) { error = "Speichern fehlgeschlagen."; return }
+        receipts.clear(); receipts.addAll(updated); resetForm()
+    }
+    Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("Einkauf und Kalkulation", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        Text(editing?.let { "Beleg Nr. $it bearbeiten" } ?: "Neuer Beleg Nr. ${(receipts.maxOfOrNull { it.number } ?: 0L) + 1L}", fontWeight = FontWeight.Bold)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(date, { date = it }, label = { Text("Einkaufsdatum") }, placeholder = { Text("TT.MM.JJJJ") }, singleLine = true, modifier = Modifier.weight(1f))
+            OutlinedTextField(merchant, { merchant = it }, label = { Text("Händler") }, singleLine = true, modifier = Modifier.weight(1f))
+        }
+        OutlinedTextField(goods, { goods = it }, label = { Text("Ware") }, modifier = Modifier.fillMaxWidth())
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(net, { net = it }, label = { Text("Netto (€)") }, singleLine = true, modifier = Modifier.weight(1f))
+            Box(Modifier.weight(1f)) {
+                OutlinedButton(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth()) { Text(rate?.let { "Steuersatz: $it %" } ?: "Steuersatz wählen") }
+                DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                    listOf(0, 7, 19).forEach { value -> DropdownMenuItem(text = { Text("$value %") }, onClick = { rate = value; expanded = false }) }
+                }
+            }
+        }
+        Text("Brutto: ${gross?.let { money(it) } ?: "–"}", fontWeight = FontWeight.Bold)
+        if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { save() }, modifier = Modifier.weight(1f)) { Text(if (editing == null) "Eingabe" else "Änderungen speichern") }
+            if (editing != null) OutlinedButton(onClick = { resetForm() }) { Text("Abbrechen") }
+        }
+        Text("Erfasste Belege (${receipts.size})", style = MaterialTheme.typography.titleLarge)
+        Text("Netto: ${money(receipts.sumOf { it.netCents })}   |   Brutto: ${money(receipts.sumOf { it.grossCents })}", fontWeight = FontWeight.Bold)
+        receipts.forEach { r ->
+            Card(Modifier.fillMaxWidth()) {
+                Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Nr. ${r.number} – ${r.date} – ${r.merchant}", fontWeight = FontWeight.Bold)
+                        Text(r.goods)
+                        Text("Netto ${money(r.netCents)} | ${r.rate} % | Brutto ${money(r.grossCents)}")
+                    }
+                    OutlinedButton(onClick = { editing = r.number; date = r.date; merchant = r.merchant; goods = r.goods; net = String.format(Locale.GERMANY, "%.2f", r.netCents / 100.0); rate = r.rate; error = "" }) { Text("Bearbeiten") }
+                }
+            }
+        }
     }
 }
