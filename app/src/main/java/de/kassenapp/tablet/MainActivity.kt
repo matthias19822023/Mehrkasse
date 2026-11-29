@@ -703,6 +703,7 @@ fun KassenApp() {
     val db = remember { KassenDb.get(context) }
     val scope = rememberCoroutineScope()
     var pendingAmtskasseRows by remember { mutableStateOf<List<AmtskasseExportRow>>(emptyList()) }
+    var pendingPurchases by remember { mutableStateOf<List<PurchaseReceipt>>(emptyList()) }
     var pendingAmtskasseOrganization by remember { mutableStateOf(OrganizationInfo()) }
     val amtskasseDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
@@ -717,6 +718,7 @@ fun KassenApp() {
                                 output = output,
                                 organization = pendingAmtskasseOrganization,
                                 rows = pendingAmtskasseRows,
+                                purchases = pendingPurchases,
                                 exportDate = Date()
                             )
                         } ?: throw IllegalStateException("Die Zieldatei konnte nicht geöffnet werden.")
@@ -1090,11 +1092,15 @@ fun KassenApp() {
                                     AmtskasseExportRow(item.articleName, articleRates[item.articleId] ?: -1, item.totalPrice)
                                 }
                             }).sortedBy { it.articleName.lowercase(Locale.GERMANY) }
-                            if (exportRows.isEmpty()) {
+                            val purchases = readPurchaseReceipts(prefs)
+                            if (exportRows.isEmpty() && purchases.isEmpty()) {
                                 android.widget.Toast.makeText(context, "Es sind noch keine gespeicherten Umsätze für die Abrechnung vorhanden.", android.widget.Toast.LENGTH_LONG).show()
+                            } else if (purchases.size > 30) {
+                                android.widget.Toast.makeText(context, "Die Excel-Vorlage bietet maximal 30 Ausgabenzeilen.", android.widget.Toast.LENGTH_LONG).show()
                             } else if (exportRows.size > 30) {
                                 android.widget.Toast.makeText(context, "Die Excel-Vorlage bietet 30 Einnahmenzeilen. Es wurden ${exportRows.size} unterschiedliche Artikel gefunden. Bitte Vorlage erweitern lassen.", android.widget.Toast.LENGTH_LONG).show()
                             } else {
+                                pendingPurchases = purchases
                                 pendingAmtskasseRows = exportRows
                                 pendingAmtskasseOrganization = organization
                                 val filenameDate = SimpleDateFormat("yyyy-MM-dd", Locale.GERMANY).format(Date())
@@ -2261,7 +2267,7 @@ private fun excelNumberCell(reference: String, style: Int, value: Double): Strin
 
 private fun replaceExcelCell(sheetXml: String, reference: String, replacement: String): String {
     val pattern = Regex("<c r=\\\"${Regex.escape(reference)}\\\"[^>]*?(?:/>|>.*?</c>)", setOf(RegexOption.DOT_MATCHES_ALL))
-    return if (pattern.containsMatchIn(sheetXml)) pattern.replaceFirst(sheetXml, replacement)
+    return if (pattern.containsMatchIn(sheetXml)) sheetXml.replaceRange(pattern.find(sheetXml)!!.range, replacement)
     else sheetXml.replace("</sheetData>", "<row r=\\\"${reference.filter(Char::isDigit)}\\\">$replacement</row></sheetData>")
 }
 
@@ -2300,9 +2306,11 @@ private fun writeAmtskasseWorkbook(
     output: java.io.OutputStream,
     organization: OrganizationInfo,
     rows: List<AmtskasseExportRow>,
+    purchases: List<PurchaseReceipt>,
     exportDate: Date
 ) {
     require(rows.size <= 30) { "Die Vorlage unterstützt maximal 30 Artikelzeilen." }
+    require(purchases.size <= 30) { "Die Vorlage unterstützt maximal 30 Ausgabenzeilen." }
     val dateText = SimpleDateFormat("dd.MM.yyyy", Locale.GERMANY).format(exportDate)
     val template = context.assets.open("Kassenblatt_Feuerwehr.xlsx")
     ZipInputStream(template).use { input ->
@@ -2372,9 +2380,30 @@ private fun writeAmtskasseWorkbook(
                     xml = setExcelFormulaCachedValue(xml, "E39", String.format(Locale.US, "%.2f", netTotal))
                     xml = setExcelFormulaCachedValue(xml, "F39", String.format(Locale.US, "%.2f", vatTotal))
                     xml = setExcelFormulaCachedValue(xml, "G39", String.format(Locale.US, "%.2f", grossTotal))
-                    xml = setExcelFormulaCachedValue(xml, "M39", "0.00")
-                    xml = setExcelFormulaCachedValue(xml, "M41", String.format(Locale.US, "%.2f", netTotal))
-                    xml = setExcelFormulaCachedValue(xml, "M43", String.format(Locale.US, "%.2f", vatTotal))
+                    for (index in 0 until 30) {
+                        val r = index + 9
+                        val item = purchases.getOrNull(index)
+                        val textStyle = if (r == 38) 17 else 8
+                        val moneyStyle = if (r == 38) 19 else 10
+                        if (item != null) {
+                            xml = replaceExcelCell(xml, "H$r", excelInlineCell("H$r", 8, "${item.number}."))
+                            xml = replaceExcelCell(xml, "I$r", excelInlineCell("I$r", textStyle, item.date))
+                            xml = replaceExcelCell(xml, "J$r", excelInlineCell("J$r", textStyle, "${item.merchant}: ${item.goods}"))
+                            xml = replaceExcelCell(xml, "K$r", excelNumberCell("K$r", moneyStyle, item.netCents / 100.0))
+                            xml = replaceExcelCell(xml, "L$r", excelNumberCell("L$r", moneyStyle, item.inputTax / 100.0))
+                        } else {
+                            xml = replaceExcelCell(xml, "H$r", "<c r=\"H$r\" s=\"8\"/>")
+                        }
+                        xml = setExcelFormulaCachedValue(xml, "M$r", String.format(Locale.US, "%.2f", (item?.grossCents ?: 0L) / 100.0))
+                    }
+                    val expenseNet = purchases.sumOf { it.netCents } / 100.0
+                    val expenseTax = purchases.sumOf { it.inputTax } / 100.0
+                    val expenseGross = purchases.sumOf { it.grossCents } / 100.0
+                    xml = setExcelFormulaCachedValue(xml, "K39", String.format(Locale.US, "%.2f", expenseNet))
+                    xml = setExcelFormulaCachedValue(xml, "L39", String.format(Locale.US, "%.2f", expenseTax))
+                    xml = setExcelFormulaCachedValue(xml, "M39", String.format(Locale.US, "%.2f", expenseGross))
+                    xml = setExcelFormulaCachedValue(xml, "M41", String.format(Locale.US, "%.2f", netTotal - expenseNet))
+                    xml = setExcelFormulaCachedValue(xml, "M43", String.format(Locale.US, "%.2f", vatTotal - expenseTax))
                     content = xml.toByteArray(Charsets.UTF_8)
                 } else if (entry.name == "xl/workbook.xml") {
                     var xml = String(bytes, Charsets.UTF_8)
@@ -2628,18 +2657,19 @@ private data class PurchaseReceipt(val number: Long, val date: String, val merch
     val outputTax: Long? get() = saleGross?.let { it - purchaseNet(it, rate) }
 }
 
-@Composable
-private fun PurchasePage(modifier: Modifier, prefs: android.content.SharedPreferences) {
-    val receipts = remember {
-        mutableStateListOf<PurchaseReceipt>().apply {
+private fun readPurchaseReceipts(prefs: android.content.SharedPreferences): List<PurchaseReceipt> = buildList {
             val json = org.json.JSONArray(prefs.getString("purchase_receipts", "[]") ?: "[]")
             for (i in 0 until json.length()) {
                 val r = json.getJSONObject(i)
                 val n = r.getLong("netCents"); val t = r.getInt("rate")
                 add(PurchaseReceipt(r.getLong("number"), r.getString("date"), r.getString("merchant"), r.getString("goods"), n, t, r.optLong("grossCents", purchaseGross(n,t)), if (r.isNull("saleGross")) null else r.getLong("saleGross")))
             }
-        }
-    }
+}.sortedBy { it.number }
+
+@Composable
+private fun PurchasePage(modifier: Modifier, prefs: android.content.SharedPreferences) {
+    val receipts = remember { mutableStateListOf<PurchaseReceipt>().apply { addAll(readPurchaseReceipts(prefs)) } }
+    var deleteNumber by remember { mutableStateOf<Long?>(null) }
     val today = remember { SimpleDateFormat("dd.MM.yyyy", Locale.GERMANY).format(java.util.Date()) }
     var editing by remember { mutableStateOf<Long?>(null) }
     var date by remember { mutableStateOf(today) }
@@ -2671,21 +2701,32 @@ private fun PurchasePage(modifier: Modifier, prefs: android.content.SharedPrefer
     val inputTax = if (gross != null && net != null) gross-net else null
     val outputTax = if (saleGross != null && t != null) saleGross-purchaseNet(saleGross,t) else null
     fun resetForm() { editing = null; date = today; merchant = ""; goods = ""; purchase = ""; fromGross = false; sale = ""; saleMode = "percent"; rate = null; error = "" }
+    fun nextNumber(): Long = maxOf(prefs.getLong("purchase_last_number", 0L), receipts.maxOfOrNull { it.number } ?: 0L) + 1L
+    fun persist(updated: List<PurchaseReceipt>): Boolean {
+        val json = org.json.JSONArray()
+        updated.forEach { r -> json.put(org.json.JSONObject().put("number",r.number).put("date",r.date).put("merchant",r.merchant).put("goods",r.goods).put("netCents",r.netCents).put("rate",r.rate).put("grossCents",r.grossCents).put("saleGross",r.saleGross ?: org.json.JSONObject.NULL)) }
+        val last = maxOf(nextNumber() - 1L, updated.maxOfOrNull { it.number } ?: 0L)
+        if (!prefs.edit().putString("purchase_receipts",json.toString()).putLong("purchase_last_number",last).commit()) { error = "Speichern fehlgeschlagen."; return false }
+        receipts.clear(); receipts.addAll(updated); return true
+    }
     fun save() {
         val format = SimpleDateFormat("dd.MM.yyyy", Locale.GERMANY).apply { isLenient = false }
         val validDate = runCatching { format.parse(date)?.let { format.format(it) == date } == true }.getOrDefault(false)
         if (!validDate || merchant.isBlank() || goods.isBlank() || net == null || gross == null || t == null || (sale.isNotBlank() && saleGross == null)) { error = "Bitte gültige Beleg- und Betragsangaben eingeben."; return }
-        val number = editing ?: ((receipts.maxOfOrNull { it.number } ?: 0L) + 1L)
+        val number = editing ?: nextNumber()
         val receipt = PurchaseReceipt(number,date,merchant.trim(),goods.trim(),net,t,gross,saleGross)
         val updated = receipts.filter { it.number != number }.plus(receipt).sortedBy { it.number }
-        val json = org.json.JSONArray()
-        updated.forEach { r -> json.put(org.json.JSONObject().put("number",r.number).put("date",r.date).put("merchant",r.merchant).put("goods",r.goods).put("netCents",r.netCents).put("rate",r.rate).put("grossCents",r.grossCents).put("saleGross",r.saleGross ?: org.json.JSONObject.NULL)) }
-        if (!prefs.edit().putString("purchase_receipts",json.toString()).commit()) { error = "Speichern fehlgeschlagen."; return }
-        receipts.clear(); receipts.addAll(updated); resetForm()
+        if (persist(updated)) resetForm()
+    }
+    deleteNumber?.let { number ->
+        AlertDialog(onDismissRequest = { deleteNumber = null }, title = { Text("Beleg löschen?") },
+            text = { Text("Beleg Nr. $number wirklich löschen?") },
+            confirmButton = { Button(onClick = { if (persist(receipts.filter { it.number != number })) resetForm(); deleteNumber = null }, colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)) { Text("Löschen") } },
+            dismissButton = { OutlinedButton(onClick = { deleteNumber = null }) { Text("Abbrechen") } })
     }
     Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("Einkauf und Kalkulation", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-        Text(editing?.let { "Beleg Nr. $it bearbeiten" } ?: "Neuer Beleg Nr. ${(receipts.maxOfOrNull { it.number } ?: 0L) + 1L}", fontWeight = FontWeight.Bold)
+        Text(editing?.let { "Beleg Nr. $it bearbeiten" } ?: "Neuer Beleg Nr. ${nextNumber()}", fontWeight = FontWeight.Bold)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(date,{date=it},label={Text("Einkaufsdatum")},placeholder={Text("TT.MM.JJJJ")},singleLine=true,modifier=Modifier.weight(1f))
             OutlinedTextField(merchant,{merchant=it},label={Text("Händler")},singleLine=true,modifier=Modifier.weight(1f))
@@ -2711,7 +2752,10 @@ private fun PurchasePage(modifier: Modifier, prefs: android.content.SharedPrefer
         if (error.isNotEmpty()) Text(error,color=MaterialTheme.colorScheme.error)
         Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
             Button(onClick={save()},modifier=Modifier.weight(1f)) { Text(if (editing == null) "Eingabe" else "Änderungen speichern") }
-            if (editing != null) OutlinedButton(onClick={resetForm()}) { Text("Abbrechen") }
+            if (editing != null) {
+                OutlinedButton(onClick={resetForm()}) { Text("Abbrechen") }
+                Button(onClick={deleteNumber=editing}, colors=ButtonDefaults.buttonColors(containerColor=MaterialTheme.colorScheme.error)) { Text("Löschen") }
+            }
         }
         Text("Erfasste Belege (${receipts.size})",style=MaterialTheme.typography.titleLarge)
         Text("Netto: ${money(receipts.sumOf { it.netCents })} | Brutto: ${money(receipts.sumOf { it.grossCents })}",fontWeight=FontWeight.Bold)
