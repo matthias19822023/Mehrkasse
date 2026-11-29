@@ -1012,6 +1012,8 @@ fun KassenApp() {
                 onSymbolManagement = { navigateTo("symbols") },
                 onProfiles = { navigateTo("profiles") },
                 onPurchases = { navigateTo("purchases") },
+                onExport = { navigateTo("exports") },
+                onReset = { navigateTo("resets") },
                 onRole = { pinAction = "open_role"; showPinDialog = true }
             )
 
@@ -1068,10 +1070,17 @@ fun KassenApp() {
                 modifier = Modifier.padding(padding),
                 isAdditionalRegister = activeRole != "Masterkasse",
                 onHistory = { navigateTo("history") },
-                onTotal = { navigateTo("total") },
-                onResetHistory = { pinAction = "reset_history"; showPinDialog = true },
-                onResetTotal = { pinAction = "reset_total"; showPinDialog = true },
-                onResetCashCount = { pinAction = "reset_cash_count"; showPinDialog = true },
+                onTotal = { navigateTo("total") }
+            )
+
+            "resets" -> if (activeRole == "Masterkasse") ResetMenuPage(
+                modifier = Modifier.padding(padding),
+                onReset = { action -> pinAction = action; showPinDialog = true }
+            ) else Text("Nur auf der Masterkasse verfügbar", modifier = Modifier.padding(padding))
+
+            "exports" -> if (activeRole == "Masterkasse") ExportMenuPage(
+                modifier = Modifier.padding(padding),
+                onExportPurchases = { exportPurchasesPdf(context, organization, prefs) },
                 onExportHistoryPdf = { exportHistoryPdf(context, db, organization) },
                 onExportTotalPdf = { exportTotalPdf(context, db, organization, prefs) },
                 onExportAmtskasse = {
@@ -1112,7 +1121,7 @@ fun KassenApp() {
                         }
                     }
                 }
-            )
+            ) else Text("Nur auf der Masterkasse verfügbar", modifier = Modifier.padding(padding))
 
             "history" -> HistoryPage(modifier = Modifier.padding(padding), db = db)
 
@@ -1162,6 +1171,11 @@ fun KassenApp() {
                     when (pinAction) {
 
                         "open_role" -> navigateTo("role")
+
+                        "reset_purchases" -> if (activeRole == "Masterkasse") {
+                            prefs.edit().remove("purchase_receipts").remove("purchase_last_number").apply()
+                            android.widget.Toast.makeText(context, "Einkauf und Kalkulation zurückgesetzt.", android.widget.Toast.LENGTH_SHORT).show()
+                        }
 
                         "reset_history" ->
 
@@ -1412,6 +1426,8 @@ fun SettingsPage(
     onSymbolManagement: () -> Unit,
     onProfiles: () -> Unit,
     onPurchases: () -> Unit,
+    onExport: () -> Unit,
+    onReset: () -> Unit,
     onRole: () -> Unit
 ) {
     Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -1422,6 +1438,8 @@ fun SettingsPage(
         OutlinedButton(onClick = onRole, modifier = Modifier.fillMaxWidth().height(64.dp)) { Text("Rolle (PIN geschützt)") }
         Button(onClick = onOrganization, enabled = !isAdditionalRegister, modifier = Modifier.fillMaxWidth().height(72.dp)) { Text("Organisation") }
         Button(onClick = onPurchases, enabled = !isAdditionalRegister, modifier = Modifier.fillMaxWidth().height(72.dp)) { Text("Einkauf und Kalkulation") }
+        Button(onClick = onExport, enabled = !isAdditionalRegister, modifier = Modifier.fillMaxWidth().height(72.dp)) { Text("Export") }
+        Button(onClick = onReset, enabled = !isAdditionalRegister, modifier = Modifier.fillMaxWidth().height(72.dp)) { Text("Rücksetzen") }
         Button(onClick = onCountCash, modifier = Modifier.fillMaxWidth().height(72.dp)) { Text("Kasse zählen") }
         OutlinedButton(onClick = onPinChange, modifier = Modifier.fillMaxWidth().height(72.dp)) { Text("PIN ändern") }
     }
@@ -1860,24 +1878,33 @@ fun EvaluationMenuPage(
     modifier: Modifier = Modifier,
     isAdditionalRegister: Boolean = false,
     onHistory: () -> Unit,
-    onTotal: () -> Unit,
-    onResetHistory: () -> Unit,
-    onResetTotal: () -> Unit,
-    onResetCashCount: () -> Unit,
-    onExportHistoryPdf: () -> Unit,
-    onExportTotalPdf: () -> Unit,
-    onExportAmtskasse: () -> Unit
+    onTotal: () -> Unit
 ) {
     Column(modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Auswertung", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
         Button(onClick = onHistory, modifier = Modifier.fillMaxWidth().height(64.dp)) { Text("Auswertung Übergaben") }
         Button(onClick = onTotal, enabled = !isAdditionalRegister, modifier = Modifier.fillMaxWidth().height(64.dp)) { Text("Gesamtauswertung") }
-        Button(onClick = onExportAmtskasse, enabled = !isAdditionalRegister, modifier = Modifier.fillMaxWidth().height(64.dp)) { Text("Abrechnung Amtskasse") }
-        OutlinedButton(onClick = onExportHistoryPdf, enabled = !isAdditionalRegister, modifier = Modifier.fillMaxWidth()) { Text("Übergaben als PDF exportieren") }
-        OutlinedButton(onClick = onResetHistory, modifier = Modifier.fillMaxWidth()) { Text("Auswertung Übergaben zurücksetzen (PIN)") }
-        OutlinedButton(onClick = onExportTotalPdf, enabled = !isAdditionalRegister, modifier = Modifier.fillMaxWidth()) { Text("Gesamtauswertung als PDF exportieren") }
-        OutlinedButton(onClick = onResetTotal, enabled = !isAdditionalRegister, modifier = Modifier.fillMaxWidth()) { Text("Gesamtauswertung zurücksetzen (PIN)") }
-        OutlinedButton(onClick = onResetCashCount, modifier = Modifier.fillMaxWidth()) { Text("Kasse zählen zurücksetzen (PIN)") }
+    }
+}
+
+@Composable
+private fun ExportMenuPage(modifier: Modifier, onExportHistoryPdf: () -> Unit, onExportTotalPdf: () -> Unit, onExportAmtskasse: () -> Unit, onExportPurchases: () -> Unit) {
+    Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("Export", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        Button(onClick = onExportHistoryPdf, modifier = Modifier.fillMaxWidth().height(64.dp)) { Text("Übergaben als PDF exportieren") }
+        Button(onClick = onExportTotalPdf, modifier = Modifier.fillMaxWidth().height(64.dp)) { Text("Gesamtauswertung als PDF exportieren") }
+        Button(onClick = onExportAmtskasse, modifier = Modifier.fillMaxWidth().height(64.dp)) { Text("Abrechnung Amtskasse als Excel exportieren") }
+        Button(onClick = onExportPurchases, modifier = Modifier.fillMaxWidth().height(64.dp)) { Text("Einkauf und Kalkulation als PDF exportieren") }
+    }
+}
+
+@Composable
+private fun ResetMenuPage(modifier: Modifier, onReset: (String) -> Unit) {
+    Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("Rücksetzen", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        listOf("reset_history" to "Auswertung Übergaben zurücksetzen (PIN)", "reset_total" to "Gesamtauswertung zurücksetzen (PIN)", "reset_cash_count" to "Kasse zählen zurücksetzen (PIN)", "reset_purchases" to "Einkauf und Kalkulation zurücksetzen (PIN)").forEach { (action, label) ->
+            OutlinedButton(onClick = { onReset(action) }, modifier = Modifier.fillMaxWidth().height(64.dp)) { Text(label) }
+        }
     }
 }
 
@@ -2778,5 +2805,42 @@ private fun PurchasePage(modifier: Modifier, prefs: android.content.SharedPrefer
                 }
             }
         }
+    }
+}
+
+
+private fun exportPurchasesPdf(context: Context, org: OrganizationInfo, prefs: android.content.SharedPreferences) {
+    val receipts = readPurchaseReceipts(prefs).sortedBy { it.number }
+    fun money(cents: Long): String = String.format(Locale.GERMANY, "%.2f €", cents / 100.0)
+    val rows = mutableListOf<String>()
+    val calculated = receipts.filter { it.saleGross != null }
+    receipts.forEach { r ->
+        rows.add("CARD:Beleg Nr. ${r.number} – ${r.date}")
+        rows.add("Händler: ${r.merchant}")
+        rows.add("Ware: ${r.goods}")
+        rows.add("Einkauf netto: ${money(r.netCents)} | brutto: ${money(r.grossCents)}")
+        rows.add("Steuersatz: ${r.rate} % | Vorsteuer: ${money(r.inputTax)}")
+        val gross = r.saleGross
+        if (gross != null) {
+            val tax = r.outputTax ?: 0L
+            val markup = if (r.grossCents > 0) String.format(Locale.GERMANY, "%.2f %%", (gross.toDouble() / r.grossCents - 1) * 100) else "–"
+            rows.add("Verkauf netto: ${money(gross-tax)} | brutto: ${money(gross)}")
+            rows.add("Wertsteigerung: $markup")
+            rows.add("Erlössteuer: ${money(tax)} | Steuerdifferenz: ${money(tax-r.inputTax)}")
+        } else rows.add("Keine Verkaufskalkulation vorhanden.")
+    }
+    rows.add("CARD:Gesamtsummen Einkauf (${receipts.size} Belege)")
+    rows.add("Netto: ${money(receipts.sumOf { it.netCents })}")
+    rows.add("Brutto: ${money(receipts.sumOf { it.grossCents })}")
+    rows.add("Vorsteuer: ${money(receipts.sumOf { it.inputTax })}")
+    rows.add("CARD:Verkaufskalkulation (${calculated.size} Belege)")
+    rows.add("Netto: ${money(calculated.sumOf { (it.saleGross ?: 0L) - (it.outputTax ?: 0L) })}")
+    rows.add("Brutto: ${money(calculated.sumOf { it.saleGross ?: 0L })}")
+    rows.add("Erlössteuer: ${money(calculated.sumOf { it.outputTax ?: 0L })}")
+    rows.add("Steuerdifferenz (nur kalkulierte Belege): ${money(calculated.sumOf { (it.outputTax ?: 0L) - it.inputTax })}")
+    try {
+        createReportPdf(context, "Einkauf_und_Kalkulation.pdf", "Einkauf und Kalkulation", org, "Alle gespeicherten Einkaufsbelege", rows)
+    } catch (error: Exception) {
+        android.widget.Toast.makeText(context, "PDF-Export fehlgeschlagen: ${error.message}", android.widget.Toast.LENGTH_LONG).show()
     }
 }
